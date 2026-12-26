@@ -1,0 +1,98 @@
+name: Compare filter_intersection against the benchmark-only commit
+on:
+  push:
+    branches: ['verify/intersection-8a24abe']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 8a24abebdac19f9f558f2863b442c7aec5b1a2c1
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify both revisions and benchmark
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 8a24abebdac19f9f558f2863b442c7aec5b1a2c1
+          test "$(git rev-parse HEAD^)" = eed7f3a4ab5c78acb0bad8827e13b3051c19119a
+          git diff --exit-code HEAD^ HEAD -- benchmarks
+          git diff --stat HEAD^ HEAD
+      - uses: prefix-dev/setup-pixi@v0.9.6
+        with:
+          environments: test
+          activate-environment: true
+          cache: false
+      - name: Install the current PR using the project's test environment
+        run: pixi run -e test install
+      - name: Compare masks, alternating times and traced allocations
+        run: |
+          pixi run -e test python -u - <<'PY'
+          import platform, subprocess, statistics, time, tracemalloc
+          from pathlib import Path
+          import numpy as np
+          import biotite.structure as struc
+          import biotite.structure.io.pdbx as pdbx
+          src='src/biotite/structure/filter.py'
+          print("ENV", platform.platform(),platform.python_version(),np.__version__)
+          current=struc.filter_intersection
+          assert Path(current.__code__.co_filename).resolve() == Path(src).resolve()
+          assert Path(src).read_bytes()==subprocess.check_output(['git','show','HEAD:'+src])
+          baseline={}
+          exec(compile(subprocess.check_output(['git','show','HEAD^:'+src]),'previous_filter.py','exec'),baseline)
+          funcs=[baseline['filter_intersection'],current]
+          rng=np.random.default_rng(1241)
+          cols=['chain_id','res_id','atom_name']
+          count=0
+          for n,m in [(0,0),(1,0),(0,3),(1,5),(10,41),(111,35),(53,53)]:
+              for repeat in range(12):
+                  a,b=struc.AtomArray(n),struc.AtomArray(m)
+                  for idx,arr in enumerate((a,b)):
+                      size=arr.array_length()
+                      arr.set_annotation('x',rng.choice([0.,-0.,1.,np.nan,3.,np.inf],size=size))
+                      arr.set_annotation('y',rng.choice(['A','B','C','LONG'][:3+idx],size=size))
+                      arr.set_annotation('z',rng.integers(-2,3,size=size,dtype=[np.int16,np.int64][idx]))
+                  for cats in [[],['x'],['y'],['z','y'],['z','x','y'],['y','x','z'],None]:
+                      expected=funcs[0](a,b,cats)
+                      active=a.get_annotation_categories() if cats is None else cats
+                      oracle=np.ones((n,m),dtype=bool)
+                      for col in active:
+                          oracle &= a.get_annotation(col)[:,None]==b.get_annotation(col)[None,:]
+                      assert np.array_equal(expected,oracle.any(axis=1))
+                      np.testing.assert_array_equal(current(a,b,cats),expected)
+                      count+=1
+          print("CONTROL",count,"synthetic cases match parent and direct row comparisons")
+          paths=sorted(Path('tests/structure/data/pdb').glob('*.bcif'))
+          assert len(paths)==23
+          stats=[[],[]]
+          for path in paths:
+              atoms=pdbx.get_structure(pdbx.BinaryCIFFile.read(path),model=1)
+              for j,cats in enumerate((cols,None)):
+                  masks=[func(atoms,atoms[::3],cats) for func in funcs]
+                  np.testing.assert_array_equal(*masks)
+                  np.testing.assert_array_equal(current(struc.stack([atoms]),atoms[::3],cats),masks[0])
+                  times=[[],[]]
+                  for r in range(10):
+                      for k in (r%2,1-r%2):
+                          then=time.perf_counter_ns()
+                          funcs[k](atoms,atoms[::3],cats)
+                          times[k].append((time.perf_counter_ns()-then)/1e6)
+                  old,new=map(statistics.median,times)
+                  peaks=[]
+                  for func in funcs:
+                      tracemalloc.start()
+                      func(atoms,atoms[::3],cats)
+                      peaks.append(tracemalloc.get_traced_memory()[1])
+                      tracemalloc.stop()
+                  print('CASE',path.stem,atoms.array_length(),j,round(old,4),round(new,4),round(old/new,3),*peaks)
+                  stats[j].append((old/new,path.stem,peaks[1]/peaks[0]))
+          for j,items in enumerate(stats):
+              ratios,names,mem=zip(*items)
+              print('RESULT',j,len(items),'median ratio',statistics.median(ratios),'range',min(items)[:2],max(items)[:2],'slower',sum(x<1 for x in ratios),'median peak ratio',statistics.median(mem),'max peak ratio',max(mem))
+          PY
+      - name: Run structure suite and the exact PR benchmark as tests
+        if: always()
+        run: pixi run -e test pytest -q --tb=short tests/structure benchmarks/structure/benchmark_filter.py
