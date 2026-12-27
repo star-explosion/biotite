@@ -509,7 +509,7 @@ def filter_intersection(
     n_atoms = array.array_length()
     n_intersect = intersect.array_length()
     if not n_atoms or not n_intersect:
-        return np.zeros(n_atoms, dtype=bool)
+        return np.zeros((n_atoms,), dtype=np.bool_)
 
     # Sort by all annotations together, then assign a group to each distinct row.
     values = []
@@ -523,7 +523,7 @@ def filter_intersection(
             _, column = np.unique(column, return_inverse=True, equal_nan=False)
         values.append(column)
     if not values:
-        return np.ones(n_atoms, dtype=bool)
+        return np.ones((n_atoms,), dtype=np.bool_)
     order = np.lexsort(values)
     same = np.ones(len(order) - 1, dtype=bool)
     # Compare narrow columns first to free space before reordering wider ones.
