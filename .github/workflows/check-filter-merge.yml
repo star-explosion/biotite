@@ -1,0 +1,147 @@
+name: Check the filter mask shape fix on the latest upstream merge
+on:
+  push:
+    branches: ['verify/filter-shape-ad30fac']
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ad30facdd180bb9dcb6e5ec225eab5d773a90ce4
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check PR head and exact upstream merge
+        run: |
+          test "$(git rev-parse HEAD)" = ad30facdd180bb9dcb6e5ec225eab5d773a90ce4
+          test "$(git rev-parse HEAD^)" = e4eebc4b875802a9b14aac913d0abe709ab435aa
+          git fetch --no-tags https://github.com/biotite-dev/biotite.git refs/pull/1241/merge
+          test "$(git rev-parse FETCH_HEAD)" = b88c9739eebc0e9871bca48d6c3ba1fa79853e27
+          git checkout --detach FETCH_HEAD
+          git log -1 --format='%H %P'
+          test "$(git rev-parse HEAD^1)" = 49f43de9dacb3b01f79d7aed43a72b98f5778f5d
+          test "$(git rev-parse HEAD^2)" = e4eebc4b875802a9b14aac913d0abe709ab435aa
+          git diff --stat HEAD^1 HEAD
+          git diff --check HEAD^1 HEAD
+          test "$(git diff --name-only HEAD^1 HEAD | wc -l)" = 3
+          git diff --exit-code HEAD^2 HEAD -- src/biotite/structure/filter.py tests/structure/test_filter.py benchmarks/structure/benchmark_filter.py
+          git restore --source=ad30facdd180bb9dcb6e5ec225eab5d773a90ce4 -- src/biotite/structure/filter.py
+          git diff --check HEAD^1
+          git diff --exit-code ad30facdd180bb9dcb6e5ec225eab5d773a90ce4 -- src/biotite/structure/filter.py tests/structure/test_filter.py benchmarks/structure/benchmark_filter.py
+          git diff HEAD
+      - uses: prefix-dev/setup-pixi@v0.9.6
+        with:
+          cache: false
+          environments: lint
+      - name: Run the project lint task
+        run: pixi run lint
+      - name: Show inferred shapes if lint failed
+        if: failure()
+        run: |
+          cat > shapes.py <<'PY'
+          import numpy as np
+          from typing import reveal_type
+          from biotite.typing import N, NDArray1
+          from biotite.structure.atoms import AtomArray
+          def masks(a: AtomArray[N]) -> NDArray1[N, np.bool_]:
+              n=a.array_length()
+              reveal_type(n)
+              reveal_type(np.zeros((n,),dtype=np.bool_))
+              reveal_type(np.full((n,),False,dtype=bool))
+              reveal_type(np.full((n,), False))
+              reveal_type(np.empty((n,),dtype=np.bool_))
+              reveal_type(np.zeros_like(a.res_id,dtype=bool))
+              return np.ones((n,),dtype=bool)
+          PY
+          pixi run -e lint pyright shapes.py
+  wheel:
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ad30facdd180bb9dcb6e5ec225eab5d773a90ce4
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check PR head and exact upstream merge
+        run: |
+          test "$(git rev-parse HEAD)" = ad30facdd180bb9dcb6e5ec225eab5d773a90ce4
+          test "$(git rev-parse HEAD^)" = e4eebc4b875802a9b14aac913d0abe709ab435aa
+          git fetch --no-tags https://github.com/biotite-dev/biotite.git refs/pull/1241/merge
+          test "$(git rev-parse FETCH_HEAD)" = b88c9739eebc0e9871bca48d6c3ba1fa79853e27
+          git checkout --detach FETCH_HEAD
+          git log -1 --format='%H %P'
+          test "$(git rev-parse HEAD^1)" = 49f43de9dacb3b01f79d7aed43a72b98f5778f5d
+          test "$(git rev-parse HEAD^2)" = e4eebc4b875802a9b14aac913d0abe709ab435aa
+          git diff --stat HEAD^1 HEAD
+          git diff --check HEAD^1 HEAD
+          test "$(git diff --name-only HEAD^1 HEAD | wc -l)" = 3
+          git diff --exit-code HEAD^2 HEAD -- src/biotite/structure/filter.py tests/structure/test_filter.py benchmarks/structure/benchmark_filter.py
+          git restore --source=ad30facdd180bb9dcb6e5ec225eab5d773a90ce4 -- src/biotite/structure/filter.py
+          git diff --check HEAD^1
+          git diff --exit-code ad30facdd180bb9dcb6e5ec225eab5d773a90ce4 -- src/biotite/structure/filter.py tests/structure/test_filter.py benchmarks/structure/benchmark_filter.py
+          git diff HEAD
+      - uses: prefix-dev/setup-pixi@v0.9.6
+        with:
+          cache: false
+          environments: test
+          activate-environment: true
+      - name: Build the internal wheel and reinstall it
+        run: |
+          pixi run build-wheel
+          pixi run -e test python -m pip install --no-deps --force-reinstall ./dist/*.whl
+      - name: Check the installed source and compare full benchmark calls
+        run: |
+          pixi run -e test python -u - <<'PY'
+          from pathlib import Path
+          import numpy as np
+          import platform, statistics, subprocess, time
+          import biotite.structure as st
+          import biotite.structure.io.pdbx as pdbx
+          from benchmarks.structure.benchmark_filter import benchmark_filter_intersection
+          path=Path('src/biotite/structure/filter.py')
+          current=st.filter_intersection
+          installed=Path(current.__code__.co_filename).resolve()
+          assert installed!=path.resolve() and 'site-packages' in installed.parts
+          assert path.read_bytes()==installed.read_bytes()
+          print('ENV',platform.python_version(),np.__version__,installed)
+          print('CPU',next(x for x in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in x))
+          registry={}
+          exec(compile(subprocess.check_output(['git','show','HEAD^1:'+str(path)]),'parent.py','exec'),registry)
+          old=registry['filter_intersection']
+          files=sorted(Path('tests/structure/data/pdb').glob('*.bcif'))
+          cases=[(p.stem,pdbx.get_structure(pdbx.BinaryCIFFile.read(p),model=1)) for p in files]
+          assert len(cases)==23
+          for full in [False,True]:
+              ratios=[]
+              for name,a in cases:
+                  cats=None if full else ['chain_id','res_id','atom_name']
+                  np.testing.assert_array_equal(old(a,a[::3],cats),current(a,a[::3],cats))
+                  timings={old:[],current:[]}
+                  for i in range(14):
+                      for f in ([old,current] if i%2==0 else [current,old]):
+                          st.filter_intersection=f
+                          start=time.perf_counter_ns()
+                          benchmark_filter_intersection(a,full)
+                          elapsed=(time.perf_counter_ns()-start)/1e6
+                          if i>=2: timings[f].append(elapsed)
+                  st.filter_intersection=current
+                  before,after=[statistics.median(timings[f]) for f in (old,current)]
+                  ratios.append(before/after)
+                  print('SAMPLE',name,full,a.array_length(),before,after,before/after)
+                  if name=='1crr':print('RESULT 1crr',full,before,after)
+              print('RESULT 23 medians',full,statistics.median(ratios),min(ratios),max(ratios),sum(v>1 for v in ratios))
+          PY
+      - name: Run project benchmarks as pytest cases
+        if: success() || failure()
+        run: pixi run -e test python -m pytest -q --tb=short benchmarks
+      - name: Test the installed package with upstream core exclusions
+        if: success() || failure()
+        run: |
+          pixi run -e test python -m pytest -q --tb=short tests --ignore=tests/sequence/align/test_statistics.py --ignore=tests/application --ignore=tests/interface --ignore=tests/database --ignore=tests/test_doctest.py --ignore=tests/test_modname.py
