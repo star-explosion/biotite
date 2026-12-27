@@ -1,0 +1,147 @@
+name: Compare filter_intersection with main on four NumPy releases
+on:
+  push:
+    branches: ['verify/filter-string-codes-75dae1f']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e4eebc4b875802a9b14aac913d0abe709ab435aa
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Confirm candidate and test atop the current upstream main
+        run: |
+          git log -1 --format='%H %P'
+          test "$(git rev-parse HEAD)" = e4eebc4b875802a9b14aac913d0abe709ab435aa
+          test "$(git rev-parse HEAD^)" = 75dae1fa76902beb262a407b656d6ff6a7b566c9
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD | wc -l)" = 2
+          git fetch --no-tags https://github.com/biotite-dev/biotite.git refs/pull/1241/merge
+          test "$(git rev-parse FETCH_HEAD)" = 18db00c9b94dfc675ae0595826aa4c1483f89dbb
+          git checkout --detach FETCH_HEAD
+          git log -1 --format='%H %P'
+          test "$(git rev-parse HEAD^1)" = 49f43de9dacb3b01f79d7aed43a72b98f5778f5d
+          test "$(git rev-parse HEAD^2)" = 75dae1fa76902beb262a407b656d6ff6a7b566c9
+          git diff --exit-code HEAD^2 HEAD -- src/biotite/structure/filter.py tests/structure/test_filter.py
+          git restore --source=e4eebc4b875802a9b14aac913d0abe709ab435aa -- src/biotite/structure/filter.py tests/structure/test_filter.py
+          git diff --exit-code e4eebc4b875802a9b14aac913d0abe709ab435aa -- src/biotite/structure/filter.py tests/structure/test_filter.py benchmarks/structure/benchmark_filter.py
+          git diff --stat HEAD^1
+          test "$(git diff --name-only HEAD^1 | wc -l)" = 3
+      - uses: prefix-dev/setup-pixi@v0.9.6
+        with:
+          environments: test
+          activate-environment: true
+          cache: false
+      - name: Build with the repository test environment
+        run: |
+          pixi run -e test install
+          pixi run -e test python -m venv --system-site-packages "$RUNNER_TEMP/floor"
+          "$RUNNER_TEMP/floor/bin/python" -m pip install --no-deps --only-binary=:all: ruff==0.9.7
+          cat > "$RUNNER_TEMP/masks.py" <<'PY'
+          import numpy as np
+          import platform, subprocess, sys
+          from pathlib import Path
+          import biotite.structure as st
+          import biotite.structure.io.pdbx as pdbx
+          src=Path('src/biotite/structure/filter.py')
+          def show(ref):
+              return subprocess.check_output(['git','show',ref+':'+str(src)])
+          print('ENV',platform.python_version(),np.__version__,np.__file__)
+          assert np.__version__==sys.argv[1]
+          new=st.filter_intersection
+          assert Path(new.__code__.co_filename).resolve()==src.resolve()
+          assert src.read_bytes()==show('HEAD')==show('e4eebc4b875802a9b14aac913d0abe709ab435aa')
+          ns={}
+          exec(compile(show('49f43de9dacb3b01f79d7aed43a72b98f5778f5d'),'upstream.py','exec'),ns)
+          old=ns['filter_intersection']
+          rng=np.random.default_rng(1241)
+          sets=[
+              ('variable',np.array(['','B','long','A','Å','AA'],dtype=np.dtypes.StringDType())),
+              ('object',np.array(['x','aa','b','x','BB',''],dtype=object)),
+              ('fixed',np.array(['β','', 'A','B','AA','C'],dtype='U2')),
+              ('bytes',np.array([b'B',b'A',b'AB',b'BA',b'CD',b''],dtype='S2')),
+              ('float',np.array([-0.,0.,np.nan,np.inf,-np.inf,1.])),
+              ('complex',np.array([2j,1j,1+1j,-1j,complex('nan'),0j])),
+              ('dates',np.array(['2001','2002','2003','2004','NaT','2006'],dtype='datetime64[D]')),
+              ('uint',np.array([0,1,2,3,2**63+1,2**64-1],dtype=np.uint64)),
+              ('bool',np.array([True,False])),
+          ]
+          count=0
+          for label,values in sets:
+              start=count
+              for n,m in [(1,1),(3,21),(80,3),(31,32),(14,14)]:
+                  for repeat in range(4):
+                      a=st.AtomArrayStack(3,n)
+                      b=st.AtomArray(m)
+                      for x,k in ((a,n),(b,m)):
+                          x.set_annotation('val',values[rng.integers(len(values),size=2*k)][::2])
+                          x.set_annotation('num',rng.integers(4,size=k,dtype=np.int16 if k==n else np.int64))
+                      for cats in (['val'],['val','num'],['num','val'],None):
+                          expected=np.ones((n,m),dtype=bool)
+                          for c in (cats if cats else a.get_annotation_categories()):
+                              expected &= a.get_annotation(c)[:,None]==b.get_annotation(c)[None,:]
+                          expected=expected.any(axis=1)
+                          for func in (old,new):
+                              mask=func(a,b,cats)
+                              assert mask.shape==(n,) and mask.dtype==bool
+                              np.testing.assert_array_equal(mask,expected,err_msg=f'{label} {n} {m} {repeat} {cats} {func.__module__}')
+                          count+=1
+              print('RESULT',label,count-start)
+          print('RESULT custom',count)
+          paths=sorted(Path('tests/structure/data/pdb').glob('*.bcif'))
+          assert len(paths)==23
+          count=0
+          for p in paths:
+              a=pdbx.get_structure(pdbx.BinaryCIFFile.read(p),model=1)
+              stack=st.stack([a,a])
+              for b in (a[:1],a[::-7],a, a[:0]):
+                  for cats in (None,['chain_id','res_id','atom_name']):
+                      expected=old(stack,b,cats)
+                      actual=new(stack,b,cats)
+                      np.testing.assert_array_equal(actual,expected)
+                      if b.array_length()==0: assert not actual.any()
+                      if b is a: assert actual.all()
+                      count+=1
+          print('RESULT two-model file cases',count)
+          import statistics,time
+          a=pdbx.get_structure(pdbx.BinaryCIFFile.read('tests/structure/data/pdb/1crr.bcif'),model=1)
+          for cats in (['chain_id','res_id','atom_name'],None):
+              times={old:[],new:[]}
+              for k in range(26):
+                  for f in ((old,new) if k%2==0 else (new,old)):
+                      t=time.perf_counter_ns()
+                      f(a,a[::3],cats)
+                      if k>=2: times[f].append((time.perf_counter_ns()-t)/1e6)
+              print('RESULT 1crr ms',cats,*(statistics.median(times[f])for f in (old,new)))
+          PY
+      - name: Test the minimum, 2.1 patch and 2.2 initial releases
+        run: |
+          ulimit -c 0
+          p="$RUNNER_TEMP/floor/bin/python"
+          for v in 2.1.0 2.1.3 2.2.0; do
+            "$p" -m pip install --no-deps --only-binary=:all: "numpy==$v"
+            "$p" -u "$RUNNER_TEMP/masks.py" "$v"
+            "$p" -m pytest -q tests/structure/test_filter.py
+          done
+      - name: Test locked runtime, structure suite and benchmark cases
+        if: success() || failure()
+        run: |
+          ulimit -c 0
+          pixi run -e test python -u "$RUNNER_TEMP/masks.py" 2.4.6
+          pixi run -e test python -m pytest -q tests/structure
+          pixi run -e test python -m pytest -q benchmarks/structure/benchmark_filter.py -o 'python_functions=benchmark_*'
+      - name: Check formatting and lint on changed files
+        if: success() || failure()
+        run: |
+          f="src/biotite/structure/filter.py tests/structure/test_filter.py benchmarks/structure/benchmark_filter.py"
+          "$RUNNER_TEMP/floor/bin/ruff" check $f
+          "$RUNNER_TEMP/floor/bin/ruff" format --check --diff $f
