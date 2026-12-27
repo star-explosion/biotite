@@ -1,0 +1,108 @@
+name: Verify the current Biotite merge and the complete filter benchmark
+on:
+  push:
+    branches: ['verify/merge-filter-18db00c']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PYTHONHASHSEED: '0'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: biotite-dev/biotite
+          ref: refs/pull/1241/merge
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify merge, base, branch and changed paths
+        run: |
+          set -e
+          git log -1 --format='%H %P'
+          test "$(git rev-parse HEAD)" = 18db00c9b94dfc675ae0595826aa4c1483f89dbb
+          test "$(git rev-parse HEAD^1)" = 49f43de9dacb3b01f79d7aed43a72b98f5778f5d
+          test "$(git rev-parse HEAD^2)" = 75dae1fa76902beb262a407b656d6ff6a7b566c9
+          git diff --check HEAD^1 HEAD
+          git diff --stat HEAD^1 HEAD
+          git diff --exit-code HEAD^2 HEAD -- src/biotite/structure/filter.py tests/structure/test_filter.py benchmarks/structure/benchmark_filter.py
+          git diff --exit-code HEAD^1 HEAD -- tests/structure/test_connect.py benchmarks/sequence
+          test "$(git diff --name-only HEAD^1 HEAD | wc -l)" = 3
+      - uses: prefix-dev/setup-pixi@v0.9.6
+        with:
+          environments: test
+          activate-environment: true
+          cache: false
+      - name: Install merge using the project test environment
+        run: pixi run -e test install
+      - name: Compare masks and time both exact benchmark calls including input slicing
+        run: |
+          pixi run -e test python -u - <<'PY'
+          import gc, platform, runpy, statistics, subprocess, time
+          from pathlib import Path
+          import numpy as np
+          import biotite.structure as st
+          import biotite.structure.io.pdbx as pdbx
+          src = Path("src/biotite/structure/filter.py")
+          new = st.filter_intersection
+          assert Path(new.__code__.co_filename).resolve() == src.resolve()
+          assert src.read_bytes() == subprocess.check_output(['git','show','HEAD:'+str(src)])
+          ns = {}
+          exec(compile(subprocess.check_output(['git','show','HEAD^1:'+str(src)]),'upstream_filter.py','exec'),ns)
+          old = ns['filter_intersection']
+          print('ENV',platform.platform(),platform.python_version(),np.__version__)
+          bench = runpy.run_path('benchmarks/structure/benchmark_filter.py')['benchmark_filter_intersection']
+          files = sorted(Path('tests/structure/data/pdb').glob('*.bcif'))
+          for path in files:
+              atoms = pdbx.get_structure(pdbx.BinaryCIFFile.read(path),model=1)
+              for cats in (['chain_id','res_id','atom_name'],None):
+                  subset=atoms[::3]
+                  np.testing.assert_array_equal(new(atoms,subset,cats),old(atoms,subset,cats))
+          print('CONTROL masks equal',len(files),'files x 2 settings')
+          atoms = pdbx.get_structure(pdbx.BinaryCIFFile.read('tests/structure/data/pdb/1crr.bcif'),model=1)
+          for all_cols in (False,True):
+              samples={old:[],new:[]}
+              for k in range(26):
+                  for func in ((old,new) if k%2==0 else (new,old)):
+                      st.filter_intersection=func
+                      start=time.perf_counter_ns()
+                      bench(atoms,all_cols)
+                      elapsed=(time.perf_counter_ns()-start)/1e6
+                      if k>=2:samples[func].append(elapsed)
+              a,b=[statistics.median(samples[f]) for f in (old,new)]
+              print('RESULT 1crr',atoms.array_length(),'all columns',all_cols,'24 alternating calls per version, median ms',a,b,'ratio',a/b)
+          st.filter_intersection=new
+          PY
+      - name: Run the upstream connectivity test and the changed filter tests
+        run: |
+          pixi run -e test pytest -q --tb=short tests/structure/test_connect.py::test_connect_via_distances_small_molecules tests/structure/test_filter.py benchmarks/structure/benchmark_filter.py
+      - name: Run all structure tests on current main and the GitHub merge
+        run: |
+          pixi run -e test python -u - <<'PY'
+          from pathlib import Path
+          import subprocess,sys,xml.etree.ElementTree as ET
+          paths = ['src/biotite/structure/filter.py','tests/structure/test_filter.py']
+          reports=[]
+          for tag in ('HEAD^1','HEAD'):
+              for p in paths:Path(p).write_bytes(subprocess.check_output(['git','show',tag+':'+p]))
+              print('INPUT',tag,subprocess.check_output(['git','rev-parse',tag],text=True).strip(),flush=True)
+              subprocess.run(['git','diff','--exit-code',tag,'--','src','tests'],check=True)
+              report='structure'+str(len(reports))+'.xml'
+              rc=subprocess.run([sys.executable,'-B','-m','pytest','-q','--tb=short','tests/structure','--junitxml='+report]).returncode
+              cases=ET.parse(report).findall('.//testcase')
+              skips={(x.attrib['classname'],x.attrib['name']) for x in cases if x.find('skipped') is not None}
+              passed={(x.attrib['classname'],x.attrib['name']) for x in cases if len(x)==0}
+              print('CONTROL',tag,'cases',len(cases),'skips',len(skips),'status',rc)
+              assert len(cases)>4000 and rc==0
+              reports.append((skips,passed))
+          assert reports[0][0]==reports[1][0]
+          extra=reports[1][1]-reports[0][1]
+          print("CONTROL extra",extra)
+          assert not reports[0][1]-reports[1][1] and [x[1] for x in extra]==['test_intersection_filter_categories']
+          PY
+      - name: Run benchmark cases with pytest, without CodSpeed
+        run: pixi run -e test pytest -q --tb=short benchmarks
