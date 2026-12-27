@@ -1,0 +1,155 @@
+name: Compare allocation and timing of annotation gathers
+on:
+  push:
+    branches: ['verify/intersection-allocation-14bf168']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 75dae1fa76902beb262a407b656d6ff6a7b566c9
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify both revisions and benchmark
+        run: |
+          git log -4 --format=%H
+          test "$(git rev-parse HEAD)" = 75dae1fa76902beb262a407b656d6ff6a7b566c9
+          test "$(git rev-parse HEAD^^)" = 8a24abebdac19f9f558f2863b442c7aec5b1a2c1
+          test "$(git rev-parse HEAD^^^)" = eed7f3a4ab5c78acb0bad8827e13b3051c19119a
+          test "$(git rev-parse HEAD^)" = 14bf1686f13dbbd544672bbeb83f32c650513a4c
+          git diff --exit-code HEAD^^^ HEAD -- benchmarks
+          git diff --stat HEAD^ HEAD
+      - uses: prefix-dev/setup-pixi@v0.9.6
+        with:
+          environments: test
+          activate-environment: true
+          cache: false
+      - name: Install the current PR using the project's test environment
+        run: pixi run -e test install
+      - name: Measure four versions on real and synthetic inputs
+        run: |
+          pixi run -e test python -u - <<'PY'
+          import gc, itertools, platform, statistics, subprocess, time, tracemalloc
+          from pathlib import Path
+          import numpy as np
+          import biotite.structure as st
+          import biotite.structure.io.pdbx as pdbx
+          path='src/biotite/structure/filter.py'
+          def source(rev):
+              return subprocess.check_output(['git','show',rev+':'+path],text=True)
+          def make(text):
+              ns={}
+              exec(compile(text,'compare_filter.py','exec'),ns)
+              return ns['filter_intersection']
+          candidate=st.filter_intersection
+          assert Path(candidate.__code__.co_filename).resolve()==Path(path).resolve()
+          assert Path(path).read_text()==source('HEAD')
+          key='    values.sort(key=lambda column: column.itemsize, reverse=True)\n'
+          assert source('HEAD').count(key)==1
+          funcs=[make(source('HEAD^^^')),make(source('HEAD^')),make(source('HEAD').replace(key,'')),candidate]
+          print('ENV',platform.platform(),platform.python_version(),np.__version__,'upstream, PR, single gather, narrow columns first')
+          rng=np.random.default_rng(1241)
+          cases=0
+          for n,m in [(0,0),(1,0),(0,3),(1,5),(10,41),(111,35),(53,53)]:
+              for repeat in range(12):
+                  a,b=st.AtomArray(n),st.AtomArray(m)
+                  for idx,arr in enumerate((a,b)):
+                      size=arr.array_length()
+                      arr.set_annotation('x',rng.choice([0.,-0.,1.,np.nan,3.,np.inf],size=size))
+                      arr.set_annotation('y',rng.choice(['A','B','C','LONG'][:3+idx],size=size))
+                      arr.set_annotation('z',rng.integers(-2,3,size=size,dtype=[np.int16,np.int64][idx]))
+                  for cats in [[],['x'],['y'],['z','y'],['z','x','y'],['y','x','z'],None]:
+                      active=a.get_annotation_categories() if cats is None else cats
+                      oracle=np.ones((n,m),dtype=bool)
+                      for col in active:
+                          oracle &= a.get_annotation(col)[:,None]==b.get_annotation(col)[None,:]
+                      for f in funcs:
+                          for names in ([cats,tuple(cats),np.array(cats,dtype=str)] if cats is not None else [None]):
+                              np.testing.assert_array_equal(f(a,b,names),oracle.any(axis=1))
+                      cases+=1
+          print("CONTROL",cases,"matched pairwise row comparison for all four implementations")
+          paths=sorted(Path('tests/structure/data/pdb').glob('*.bcif'))
+          assert len(paths)==23
+          def measure(atoms,cats,rounds):
+              subset=atoms[::3]
+              expected=funcs[0](atoms,subset,cats)
+              for f in funcs:
+                  np.testing.assert_array_equal(f(atoms,subset,cats),expected)
+                  np.testing.assert_array_equal(f(st.stack([atoms]),subset,cats),expected)
+              samples=[[]for f in funcs]
+              for order in rounds:
+                  for i in order:
+                      start=time.perf_counter_ns()
+                      funcs[i](atoms,subset,cats)
+                      samples[i].append((time.perf_counter_ns()-start)/1e6)
+              def peak(f,include_slice):
+                  tracemalloc.start()
+                  f(atoms,atoms[::3] if include_slice else subset,cats)
+                  value=tracemalloc.get_traced_memory()[1]
+                  tracemalloc.stop()
+                  return value
+              return [statistics.median(x) for x in samples],[peak(f,False) for f in funcs],[peak(f,True) for f in funcs]
+          rows=[[],[]]
+          cols=['chain_id','res_id','atom_name']
+          for p in paths:
+              atoms=pdbx.get_structure(pdbx.BinaryCIFFile.read(p),model=1)
+              for j,cats in enumerate([cols,None]):
+                  t,m,s=measure(atoms,cats,itertools.permutations(range(4)))
+                  print('CASE',p.stem,atoms.array_length(),j,[round(k,5) for k in t],m,s)
+                  rows[j].append((t,m,s))
+          for j,results in enumerate(rows):
+              for prev,next_ in [(0,1),(0,2),(0,3),(1,2),(1,3),(2,3)]:
+                  t=[x[0][prev]/x[0][next_] for x in results]
+                  m=[x[1][next_]/x[1][prev] for x in results]
+                  s=[x[2][next_]/x[2][prev] for x in results]
+                  print('RESULT',j,prev,'to',next_,'median speedup, min, slower, median peak ratio, max, median incl slice',round(statistics.median(t),4),round(min(t),4),sum(x<1 for x in t),round(statistics.median(m),4),round(max(m),4),round(statistics.median(s),4))
+          print('CONTROL wide synthetic annotations')
+          for width in [4,64,256]:
+              atoms=st.AtomArray(20000)
+              atoms.set_annotation('code',rng.choice(np.array(['A','B','C','AA'],dtype='U'+str(width)),size=20000))
+              atoms.set_annotation('number',np.arange(20000)%101)
+              for cats in [['code','number'],['number','code'],None]:
+                  t,m,s=measure(atoms,cats,[(0,1,2,3),(1,3,0,2),(2,0,3,1),(3,2,1,0)])
+                  print('RESULT synthetic',width,cats,[round(k,3) for k in t],m)
+          PY
+      - name: Run filters and benchmark on the PR
+        run: pixi run -e test pytest -q --tb=short tests/structure/test_filter.py benchmarks/structure/benchmark_filter.py
+      - name: Check format and lint
+        run: |
+          python -m pip install ruff
+          ruff check src/biotite/structure/filter.py tests/structure/test_filter.py benchmarks/structure/benchmark_filter.py
+          ruff format --check src/biotite/structure/filter.py tests/structure/test_filter.py benchmarks/structure/benchmark_filter.py
+      - name: Compare the structure suite with the same CCD
+        run: |
+          pixi run -e test python -u - <<'PY'
+          from pathlib import Path
+          import os,sys,subprocess,xml.etree.ElementTree as ET
+          src=Path('src/biotite/structure/filter.py')
+          paths=[src,Path('tests/structure/test_filter.py')]
+          reports=[]
+          try:
+              for tag in ['HEAD^^^','HEAD']:
+                  for path in paths:
+                      path.write_bytes(subprocess.check_output(['git','show',tag+':'+str(path)]))
+                  print('INPUT',tag,subprocess.check_output(['git','rev-parse',tag],text=True).strip())
+                  report=Path('report-'+str(len(reports))+'.xml')
+                  rc=subprocess.run([sys.executable,'-m','pytest','-q','--tb=short','tests/structure','benchmarks/structure/benchmark_filter.py','--junitxml='+str(report)],env=dict(os.environ,PYTHONHASHSEED='0')).returncode
+                  assert rc in [0,1]
+                  cases=ET.parse(report).findall('.//testcase')
+                  assert len(cases)>4800 and not any(x.find('error') is not None for x in cases)
+                  failures=[(x.attrib['name'],x.find('failure').text) for x in cases if x.find('failure') is not None]
+                  skipped=[x.attrib['name'] for x in cases if x.find('skipped') is not None]
+                  print('CONTROL',tag,len(cases),'tested',len(skipped),'skipped',len(failures),'failures',[x[0] for x in failures][:10])
+                  reports.append((sorted(x.attrib['name']for x in cases if x.attrib['name']!='test_intersection_filter_categories'),sorted(failures),sorted(skipped)))
+          finally:
+              for path in paths:
+                  path.write_bytes(subprocess.check_output(['git','show','HEAD:'+str(path)]))
+          assert reports[0]==reports[1], 'structure suite outcomes or failure details changed'
+          assert all('test_connect_via_distances_small_molecules' in name for name,_ in failures)
+          print('CONTROL Original cases, skips, and complete failure texts match the baseline')
+          PY
+          git diff --exit-code HEAD -- src/biotite/structure/filter.py tests/structure/test_filter.py
