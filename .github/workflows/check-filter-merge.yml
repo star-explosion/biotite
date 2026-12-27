@@ -1,0 +1,77 @@
+name: Compare type inference for shape-preserving NumPy masks
+on:
+  push:
+    branches: ['verify/filter-type-probe-b88c973']
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e4eebc4b875802a9b14aac913d0abe709ab435aa
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check PR head and exact upstream merge
+        run: |
+          test "$(git rev-parse HEAD)" = e4eebc4b875802a9b14aac913d0abe709ab435aa
+          git fetch --no-tags https://github.com/biotite-dev/biotite.git refs/pull/1241/merge
+          test "$(git rev-parse FETCH_HEAD)" = b88c9739eebc0e9871bca48d6c3ba1fa79853e27
+          git checkout --detach FETCH_HEAD
+          git log -1 --format='%H %P'
+          test "$(git rev-parse HEAD^1)" = 49f43de9dacb3b01f79d7aed43a72b98f5778f5d
+          test "$(git rev-parse HEAD^2)" = e4eebc4b875802a9b14aac913d0abe709ab435aa
+          git diff --stat HEAD^1 HEAD
+          git diff --check HEAD^1 HEAD
+          test "$(git diff --name-only HEAD^1 HEAD | wc -l)" = 3
+          git diff --exit-code HEAD^2 HEAD -- src/biotite/structure/filter.py tests/structure/test_filter.py benchmarks/structure/benchmark_filter.py
+      - uses: prefix-dev/setup-pixi@v0.9.6
+        with:
+          cache: false
+          environments: lint
+      - name: Probe shape annotations against the locked numpy stubs
+        run: |
+          cat > shapes.py <<'PY'
+          import numpy as np
+          from typing import cast, reveal_type
+          from biotite.typing import M, N, NDArray1
+          from biotite.structure.atoms import AtomArray, AtomArrayStack
+          def example(a: AtomArray[N] | AtomArrayStack[M,N]) -> NDArray1[N, np.bool_]:
+              n=a.array_length()
+              shape: tuple[N]=(n,)
+              reveal_type(shape)
+              reveal_type(np.zeros(shape, dtype=np.bool_))
+              reveal_type(np.ones(shape, dtype=np.bool_))
+              reveal_type(np.full(shape, True, dtype=np.bool_))
+              reveal_type(np.zeros_like(a.res_id, dtype=np.bool_))
+              reveal_type(np.fromiter((True for _ in range(n)), bool, count=n))
+              reveal_type(np.empty(shape, dtype=np.bool_))
+              return cast(NDArray1[N, np.bool_], np.zeros(n, dtype=bool))
+          PY
+          pixi run -e lint pyright shapes.py
+      - name: Compare return type checks on the complete module
+        run: |
+          pixi run -e lint python - <<'PY'
+          from pathlib import Path
+          p=Path('src/biotite/structure/filter.py')
+          text=p.read_text()
+          for style in ['cast','shape','shapefull']:
+              source=text
+              if style=='cast':
+                  source=source.replace('from typing import Any','from typing import Any, cast')
+              else:
+                  source=source.replace('    n_intersect = intersect.array_length()', '    n_intersect = intersect.array_length()\n    mask_shape: tuple[N] = (n_atoms,)')
+              for fn,val in [('zeros','False'),('ones','True')]:
+                  expr=f'np.{fn}(n_atoms, dtype=bool)'
+                  out={'cast':f'cast(NDArray1[N, np.bool_], {expr})','shape':f'np.{fn}(mask_shape, dtype=np.bool_)','shapefull':f'np.full(mask_shape, {val}, dtype=np.bool_)'}[style]
+                  assert source.count(expr)==1
+                  source=source.replace(expr,out)
+              Path('candidate_'+style+'.py').write_text(source)
+          PY
+          for style in cast shape shapefull; do
+            code=0
+            pixi run -e lint pyright "candidate_$style.py" || code=$?
+            echo "CHECK $style $code"
+          done
