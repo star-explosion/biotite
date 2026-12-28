@@ -1,0 +1,113 @@
+name: Check intersection masks across independent structure files
+on:
+  push:
+    branches: ['verify/filter-format-pairs-4385f98']
+permissions:
+  contents: read
+jobs:
+  wheel:
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 4385f988beec2145419091a67f8661074dbf8f8b
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check PR head and exact upstream merge
+        run: |
+          test "$(git rev-parse HEAD)" = 4385f988beec2145419091a67f8661074dbf8f8b
+          test "$(git rev-parse HEAD^)" = e4eebc4b875802a9b14aac913d0abe709ab435aa
+          git fetch --no-tags https://github.com/biotite-dev/biotite.git refs/pull/1241/merge
+          test "$(git rev-parse FETCH_HEAD)" = 0295248623305e1d1992bd8a7d0627054be6f4e1
+          git checkout --detach FETCH_HEAD
+          git log -1 --format='%H %P'
+          test "$(git rev-parse HEAD^1)" = 49f43de9dacb3b01f79d7aed43a72b98f5778f5d
+          test "$(git rev-parse HEAD^2)" = 4385f988beec2145419091a67f8661074dbf8f8b
+          git diff --stat HEAD^1 HEAD
+          git diff --check HEAD^1 HEAD
+          test "$(git diff --name-only HEAD^1 HEAD | wc -l)" = 3
+          git diff --exit-code HEAD^2 HEAD -- src/biotite/structure/filter.py tests/structure/test_filter.py benchmarks/structure/benchmark_filter.py
+      - uses: prefix-dev/setup-pixi@5185adfbffb4bd703da3010310260805d89ebb11
+        with:
+          cache: false
+          environments: test
+          activate-environment: true
+      - name: Build the internal wheel and reinstall it
+        run: |
+          pixi run build-wheel
+          pixi run -e test python -m pip install --no-deps --force-reinstall ./dist/*.whl
+      - name: Compare independently loaded PDB, CIF and BinaryCIF pairs
+        run: |
+          pixi run -e test python -u - <<'PY'
+          from pathlib import Path
+          import numpy as np
+          import platform, statistics, subprocess, time
+          import biotite.structure as st
+          import biotite.structure.io.pdbx as pdbx
+          from benchmarks.structure.benchmark_filter import benchmark_filter_intersection
+          path=Path('src/biotite/structure/filter.py')
+          current=st.filter_intersection
+          installed=Path(current.__code__.co_filename).resolve()
+          assert installed!=path.resolve() and 'site-packages' in installed.parts
+          assert path.read_bytes()==installed.read_bytes()
+          print('ENV',platform.python_version(),np.__version__,installed)
+          print('CPU',next(x for x in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in x))
+          registry={}
+          exec(compile(subprocess.check_output(['git','show','HEAD^1:'+str(path)]),'parent.py','exec'),registry)
+          old=registry['filter_intersection']
+          import biotite.structure.io.pdb as pdb
+          from itertools import combinations
+          from collections import Counter
+          from tests.util import data_dir
+          root=data_dir('structure')/'pdb'
+          opts=dict(model=1,extra_fields=['b_factor','occupancy'])
+          files=sorted(root.glob('*.bcif'))
+          assert len(files)==23
+          structures={p.stem:pdbx.get_structure(pdbx.BinaryCIFFile.read(p),**opts) for p in files}
+          native={}
+          for p in files:
+              native[p.stem,'cif']=pdbx.get_structure(pdbx.CIFFile.read(p.with_suffix('.cif')),**opts)
+              if p.with_suffix('.pdb').exists():
+                  native[p.stem,'pdb']=pdb.get_structure(pdb.PDBFile.read(p.with_suffix('.pdb')),**opts)
+          print('INPUT',len(structures),Counter(ext for name,ext in native))
+          assert len(native)==42
+          def rows(a,keys):
+              return list(zip(*(a.get_annotation(k).tolist() for k in keys)))
+          counts=Counter()
+          def compare(label,a,b,mode,cols):
+              keys=cols if cols is not None else sorted(set(a.get_annotation_categories()) & set(b.get_annotation_categories()))
+              assert keys
+              left,right=rows(a,keys),rows(b,keys)
+              for x,y,l,r in ((a,b,left,right),(b,a,right,left)):
+                  other=set(r)
+                  expected=np.asarray([t in other for t in l],dtype=bool)
+                  baseline=old(x,y,cols)
+                  after=current(x,y,cols)
+                  assert after.dtype==bool and after.shape==expected.shape
+                  np.testing.assert_array_equal(baseline,expected,err_msg=str((label,mode,'base')))
+                  np.testing.assert_array_equal(after,expected,err_msg=str((label,mode,'head')))
+                  counts[label[0],mode,'checks']+=1
+                  counts[label[0],mode,'partial']+=int(expected.any() and not expected.all())
+                  counts[label[0],mode,'none']+=int(not expected.any())
+                  counts[label[0],mode,'all']+=int(expected.all())
+                  counts[label[0],mode,'rows']+=len(expected)
+                  counts[label[0],mode,'matches']+=int(expected.sum())
+          for (name,ext),other in native.items():
+              for mode,cols in [('three',['chain_id','res_id','atom_name']),('insertion',['chain_id','res_id','ins_code','res_name','atom_name']),('all',None)]:
+                  compare((ext,name),structures[name],other,mode,cols)
+          for block in ('cif','pdb'):
+              for mode in ('three','insertion','all'):
+                  print('CASES',block,mode,{k:v for (b,m,k),v in counts.items() if b==block and m==mode})
+          for (name,a),(other,b) in combinations(structures.items(),2):
+              for mode,cols in [('three',['chain_id','res_id','atom_name']),('all',None)]:
+                  compare(('different',name,other),a,b,mode,cols)
+          for mode in ('three','all'):
+              print('CASES','different',mode,{k:v for (b,m,k),v in counts.items() if b=='different' and m==mode})
+          total=sum(v for (b,m,k),v in counts.items() if k=='checks')
+          assert total==1264
+          print('MATCH',total,'Boolean masks matched the parent and an independent tuple reference using separately loaded files')
+          PY
