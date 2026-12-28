@@ -1,2 +1,0 @@
-Homology and alignment
-----------------------

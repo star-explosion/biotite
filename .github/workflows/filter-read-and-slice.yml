@@ -1,0 +1,130 @@
+name: Compare selection across default BinaryCIF and PDB identifiers
+on:
+  push:
+    branches: ['verify/filter-default-fields-4385f98']
+permissions:
+  contents: read
+jobs:
+  wheel:
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 4385f988beec2145419091a67f8661074dbf8f8b
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check PR head and exact upstream merge
+        run: |
+          test "$(git rev-parse HEAD)" = 4385f988beec2145419091a67f8661074dbf8f8b
+          test "$(git rev-parse HEAD^)" = e4eebc4b875802a9b14aac913d0abe709ab435aa
+          git fetch --no-tags https://github.com/biotite-dev/biotite.git refs/pull/1241/merge
+          test "$(git rev-parse FETCH_HEAD)" = 0295248623305e1d1992bd8a7d0627054be6f4e1
+          git checkout --detach FETCH_HEAD
+          git log -1 --format='%H %P'
+          test "$(git rev-parse HEAD^1)" = 49f43de9dacb3b01f79d7aed43a72b98f5778f5d
+          test "$(git rev-parse HEAD^2)" = 4385f988beec2145419091a67f8661074dbf8f8b
+          git diff --stat HEAD^1 HEAD
+          git diff --check HEAD^1 HEAD
+          test "$(git diff --name-only HEAD^1 HEAD | wc -l)" = 3
+          git diff --exit-code HEAD^2 HEAD -- src/biotite/structure/filter.py tests/structure/test_filter.py benchmarks/structure/benchmark_filter.py
+      - uses: prefix-dev/setup-pixi@5185adfbffb4bd703da3010310260805d89ebb11
+        with:
+          cache: false
+          environments: test
+          activate-environment: true
+      - name: Build the internal wheel and reinstall it
+        run: |
+          pixi run build-wheel
+          pixi run -e test python -m pip install --no-deps --force-reinstall ./dist/*.whl
+      - name: Check default label fields against author-numbered PDB records
+        run: |
+          pixi run -e test python -u - <<'PY'
+          from pathlib import Path
+          import numpy as np
+          import platform, statistics, subprocess, time
+          import biotite.structure as st
+          import biotite.structure.io.pdbx as pdbx
+          from benchmarks.structure.benchmark_filter import benchmark_filter_intersection
+          path=Path('src/biotite/structure/filter.py')
+          current=st.filter_intersection
+          installed=Path(current.__code__.co_filename).resolve()
+          assert installed!=path.resolve() and 'site-packages' in installed.parts
+          assert path.read_bytes()==installed.read_bytes()
+          print('ENV',platform.python_version(),np.__version__,installed)
+          print('CPU',next(x for x in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in x))
+          registry={}
+          exec(compile(subprocess.check_output(['git','show','HEAD^1:'+str(path)]),'parent.py','exec'),registry)
+          old=registry['filter_intersection']
+          import biotite.structure.io.pdb as pdb
+          from itertools import combinations
+          from collections import Counter
+          from tests.util import data_dir
+          root=data_dir('structure')/'pdb'
+          import gc, warnings, itertools
+          warnings.filterwarnings('ignore',category=UserWarning)
+          import gc, warnings, itertools
+          warnings.filterwarnings('ignore',category=UserWarning)
+          files=sorted(p for p in root.glob('*.bcif') if p.with_suffix('.pdb').is_file())
+          assert len(files)==19
+          print('CONTROL',len(files),'pairs, first model, 2 warmup pairs then 12 alternating timed pairs; no startup, OS cache warm')
+          def load(p):
+              left=pdbx.get_structure(pdbx.BinaryCIFFile.read(p),model=1)
+              right=pdb.get_structure(pdb.PDBFile.read(p.with_suffix('.pdb')),model=1)
+              return left,right
+          def rows(a,names):
+              return list(zip(*(a.get_annotation(k).tolist() for k in names)))
+          def reference(x,y,cols):
+              keys=cols if cols is not None else sorted(set(x.get_annotation_categories()) & set(y.get_annotation_categories()))
+              assert keys
+              rhs=set(rows(y,keys))
+              return np.asarray([r in rhs for r in rows(x,keys)],dtype=bool)
+          def verify(selected,truth):
+              assert selected.get_annotation_categories()==truth.get_annotation_categories()
+              for k in truth.get_annotation_categories():
+                  np.testing.assert_array_equal(selected.get_annotation(k),truth.get_annotation(k),strict=True)
+              np.testing.assert_array_equal(selected.coord,truth.coord,strict=True)
+          def timed(p,fn,cols):
+              begin=time.perf_counter_ns()
+              x,y=load(p)
+              read=time.perf_counter_ns()
+              mask=fn(x,y,cols)
+              selected=x[mask]
+              done=time.perf_counter_ns()
+              return mask,selected,((done-begin)/1e6,(done-read)/1e6)
+          total=0
+          for name,cols in [('three',['chain_id','res_id','atom_name']),('shared',None)]:
+              times=np.zeros((len(files),2,12,2))
+              hits=atoms=partial=wins=empty=0
+              for i,p in enumerate(files):
+                  x,y=load(p)
+                  expected=reference(x,y,cols)
+                  truth=x[expected]
+                  hits+=int(expected.sum())
+                  atoms+=len(expected)
+                  empty+=int(not expected.any())
+                  partial+=int(expected.any() and not expected.all())
+                  for pair in range(-2,12):
+                      for j in ([0,1] if (pair+i)%2==0 else [1,0]):
+                          gc.collect()
+                          mask,selected,ms=timed(p,[old,current][j],cols)
+                          np.testing.assert_array_equal(mask,expected,strict=True)
+                          verify(selected,truth)
+                          total+=1
+                          if pair>=0:times[i,j,pair]=ms
+                  med=np.median(times[i],axis=1)
+                  wins+=int(med[0,0]>med[1,0])
+                  print('FILE',name,p.stem,len(expected),int(expected.sum()),np.round(med,4).tolist())
+              assert np.all(times>0) and 0<hits<atoms and partial>0 and empty>0
+              print('MATCH',name,'selected',hits,'of',atoms,'partial',partial,'empty',empty,'faster files',wins)
+              for k,scope in enumerate(['full','filter+slice']):
+                  batch=times.sum(axis=0)[:,:,k]
+                  before,after=np.median(batch,axis=1)
+                  print('RESULT',name,scope,'ms',round(before,3),round(after,3),'saved %',round(100*(1-after/before),2),'wins',int((batch[0]>batch[1]).sum()),'of 12','file ratio median',round(float(np.median(np.median(times[:,0,:,k],axis=1)/np.median(times[:,1,:,k],axis=1))),3))
+                  print('BATCH',name,scope,np.round(batch,2).tolist())
+          assert total==1064
+          print('MATCH',total,'selections, masks vs tuple reference, all output annotations and coordinates')
+          PY
