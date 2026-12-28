@@ -1,0 +1,159 @@
+name: Check the same installed wheel and benchmark with two NumPy versions
+on:
+  push:
+    branches: ['verify/filter-paired-numpy-4385f98']
+permissions:
+  contents: read
+jobs:
+  wheel:
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 4385f988beec2145419091a67f8661074dbf8f8b
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check PR head and exact upstream merge
+        run: |
+          test "$(git rev-parse HEAD)" = 4385f988beec2145419091a67f8661074dbf8f8b
+          test "$(git rev-parse HEAD^)" = e4eebc4b875802a9b14aac913d0abe709ab435aa
+          git fetch --no-tags https://github.com/biotite-dev/biotite.git refs/pull/1241/merge
+          test "$(git rev-parse FETCH_HEAD)" = 0295248623305e1d1992bd8a7d0627054be6f4e1
+          git checkout --detach FETCH_HEAD
+          git log -1 --format='%H %P'
+          test "$(git rev-parse HEAD^1)" = 49f43de9dacb3b01f79d7aed43a72b98f5778f5d
+          test "$(git rev-parse HEAD^2)" = 4385f988beec2145419091a67f8661074dbf8f8b
+          git diff --stat HEAD^1 HEAD
+          git diff --check HEAD^1 HEAD
+          test "$(git diff --name-only HEAD^1 HEAD | wc -l)" = 3
+          git diff --exit-code HEAD^2 HEAD -- src/biotite/structure/filter.py tests/structure/test_filter.py benchmarks/structure/benchmark_filter.py
+      - uses: prefix-dev/setup-pixi@5185adfbffb4bd703da3010310260805d89ebb11
+        with:
+          cache: false
+          environments: test
+          activate-environment: true
+      - name: Build the internal wheel and reinstall it
+        run: |
+          pixi run build-wheel
+          pixi run -e test python -m pip install --no-deps --force-reinstall ./dist/*.whl
+      - name: Set up a second NumPy with all other installed packages shared
+        run: |
+          set -euo pipefail
+          pixi run -e test python -m venv --system-site-packages "$GITHUB_WORKSPACE/np26"
+          p="$GITHUB_WORKSPACE/np26/bin/python"
+          "$p" -m pip install --no-deps --only-binary=:all: numpy==2.6.0
+          pixi run -e test python -c 'import numpy as np;print(np.__version__);assert np.__version__=="2.4.6"'
+          echo "PYTHONHASHSEED=0" >> "$GITHUB_ENV"
+      - name: Same machine and Python, reverse the version order in the second round
+        run: |
+          set -euo pipefail
+          cat > timings.py <<'PY'
+          from pathlib import Path
+          import numpy as np
+          import platform, statistics, subprocess, time
+          import biotite.structure as st
+          import biotite.structure.io.pdbx as pdbx
+          from benchmarks.structure.benchmark_filter import benchmark_filter_intersection
+          import sys
+          assert np.__version__==sys.argv[1]
+          path=Path('src/biotite/structure/filter.py')
+          current=st.filter_intersection
+          installed=Path(current.__code__.co_filename).resolve()
+          assert installed!=path.resolve() and 'site-packages' in installed.parts
+          assert path.read_bytes()==installed.read_bytes()
+          print('ENV',platform.python_version(),np.__version__,installed)
+          print('CPU',next(x for x in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in x))
+          registry={}
+          exec(compile(subprocess.check_output(['git','show','HEAD^1:'+str(path)]),'parent.py','exec'),registry)
+          old=registry['filter_intersection']
+          files=sorted(Path('tests/structure/data/pdb').glob('*.bcif'))
+          cases=[(p.stem,pdbx.get_structure(pdbx.BinaryCIFFile.read(p),model=1)) for p in files]
+          assert len(cases)==23
+          for full in [False,True]:
+              ratios=[]
+              for name,a in cases:
+                  cats=None if full else ['chain_id','res_id','atom_name']
+                  np.testing.assert_array_equal(old(a,a[::3],cats),current(a,a[::3],cats))
+                  timings={old:[],current:[]}
+                  for i in range(14):
+                      for f in ([old,current] if i%2==0 else [current,old]):
+                          st.filter_intersection=f
+                          start=time.perf_counter_ns()
+                          benchmark_filter_intersection(a,full)
+                          elapsed=(time.perf_counter_ns()-start)/1e6
+                          if i>=2: timings[f].append(elapsed)
+                  st.filter_intersection=current
+                  before,after=[statistics.median(timings[f]) for f in (old,current)]
+                  ratios.append(before/after)
+                  print('SAMPLE',name,full,a.array_length(),before,after,before/after)
+                  if name=='1crr':print('RESULT 1crr',full,before,after)
+              print('RESULT 23 medians',full,statistics.median(ratios),min(ratios),max(ratios),sum(v>1 for v in ratios))
+          PY
+          py24="$GITHUB_WORKSPACE/.pixi/envs/test/bin/python"
+          py26="$GITHUB_WORKSPACE/np26/bin/python"
+          "$py24" -u timings.py 2.4.6
+          "$py26" -u timings.py 2.6.0
+          "$py26" -u timings.py 2.6.0
+          "$py24" -u timings.py 2.4.6
+      - name: Byte order, embedded zero characters and missing strings
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          cat > unusual.py <<'PY'
+          from pathlib import Path
+          import numpy as np
+          import platform, statistics, subprocess, time
+          import biotite.structure as st
+          import biotite.structure.io.pdbx as pdbx
+          from benchmarks.structure.benchmark_filter import benchmark_filter_intersection
+          import sys
+          assert np.__version__==sys.argv[1]
+          path=Path('src/biotite/structure/filter.py')
+          current=st.filter_intersection
+          installed=Path(current.__code__.co_filename).resolve()
+          assert installed!=path.resolve() and 'site-packages' in installed.parts
+          assert path.read_bytes()==installed.read_bytes()
+          print('ENV',platform.python_version(),np.__version__,installed)
+          print('CPU',next(x for x in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in x))
+          registry={}
+          exec(compile(subprocess.check_output(['git','show','HEAD^1:'+str(path)]),'parent.py','exec'),registry)
+          old=registry['filter_intersection']
+          def check_special():
+              null = chr(0)
+              values = ["CG","C","AC","AG","C","CG","G","AA","G"]
+              string_nulls = ["N"+null+"A","N"+null+"B","C","A","N"+null+"C","G","C","A","N"+null+"B"]
+              miss = ["CA",np.nan,"C",np.nan,"CC","C",np.nan,"CC","CG"]
+              cases=[("unicode",values,"U8"),("complex",[1+2j,1-2j,3+1j,1+2j,3+1j,1+3j,1+2j,1-2j,2+3j],"c16"),("fixed",string_nulls,"U8"),("variable",string_nulls,np.dtypes.StringDType()),("missing",miss,np.dtypes.StringDType(na_object=np.nan))]
+              for label,data,typ in cases:
+                  drift=0
+                  total=0
+                  non_native=0
+                  variants=["<",">"] if isinstance(typ,str) else [""]
+                  for l in variants:
+                      for r in variants:
+                          for reverse in [False,True]:
+                              x,y=data[:5],data[5:]
+                              if reverse:x,y=y,x
+                              a,b=st.AtomArray(len(x)),st.AtomArray(len(y))
+                              a.set_annotation("tag",np.array(x,dtype=l+typ if l else typ))
+                              b.set_annotation("tag",np.array(y,dtype=r+typ if r else typ))
+                              non_native+=int(not np.concatenate([a.tag,b.tag]).dtype.isnative)
+                              a.set_annotation("id",np.arange(len(x))%2)
+                              b.set_annotation("id",np.arange(len(y))%2)
+                              for keys in [["tag"],["tag","id"],["id","tag"]]:
+                                  first=old(a,b,keys)
+                                  second=current(a,b,keys)
+                                  np.testing.assert_array_equal(first,second,err_msg=str((label,l,r,reverse,keys)))
+                                  exp=[any(v==u and (len(keys)==1 or i%2==j%2) for j,u in enumerate(y)) for i,v in enumerate(x)]
+                                  drift+=int(not np.array_equal(first,exp))
+                                  total+=1
+                  print("SPECIAL",np.__version__,label,total,"head vs base identical, reference mismatches",drift,"non-native after concatenation",non_native)
+                  if np.__version__=="2.6.0":assert drift==0
+          check_special()
+          PY
+          "$GITHUB_WORKSPACE/.pixi/envs/test/bin/python" -u unusual.py 2.4.6
+          "$GITHUB_WORKSPACE/np26/bin/python" -u unusual.py 2.6.0
